@@ -1,0 +1,253 @@
+# Builds a Svidas release from the private source and publishes it here with checksums,
+# SBOMs, licence notices and signed build attestations (SLSA build provenance).
+# Runs only when the owner starts it by hand (Actions → release → Run workflow).
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Source tag to build, like v0.2.0"
+        required: true
+        type: string
+      publish_npm:
+        description: "Also publish the npm package (needs the NPM_TOKEN secret)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  TAG: ${{ inputs.tag }}
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tag looks like vX.Y.Z
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must look like v1.2.3" >&2; exit 1; }'
+
+  build:
+    needs: check-tag
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: patapim-code/Johnny
+          ref: ${{ inputs.tag }}
+          path: src
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }} --bin svidas --bin svidas-proxy
+        working-directory: src
+      - name: Package
+        run: |
+          dir="svidas-$TAG-${{ matrix.name }}"
+          mkdir -p "dist/$dir"
+          ext=""; [[ "$RUNNER_OS" == Windows ]] && ext=".exe"
+          for bin in svidas svidas-proxy; do cp "src/target/${{ matrix.target }}/release/$bin$ext" "dist/$dir/"; done
+          cp -r src/examples src/README.md src/LICENSE "dist/$dir/"
+          "dist/$dir/svidas$ext" validate "dist/$dir/examples/svidas.yaml"
+          cd dist
+          if [[ "$RUNNER_OS" == Windows ]]; then 7z a "$dir.zip" "$dir" > /dev/null; else tar czf "$dir.tar.gz" "$dir"; fi
+          rm -rf "$dir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  installer:
+    needs: check-tag
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: patapim-code/Johnny
+          ref: ${{ inputs.tag }}
+          path: src
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - run: cargo install tauri-cli --version 2.13.1 --locked
+      - run: sh scripts/fetch-cloudflared.sh && cargo tauri build --bundles nsis
+        working-directory: src/desktop
+      - run: mkdir dist && cp src/desktop/target/release/bundle/nsis/*-setup.exe dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-installer
+          path: dist/*
+          if-no-files-found: error
+
+  # A ready-to-deploy Cloudflare Worker, so deploying needs only Node.
+  worker:
+    needs: check-tag
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: patapim-code/Johnny
+          ref: ${{ inputs.tag }}
+          path: src
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: cargo install wasm-bindgen-cli --version =0.2.129 --locked
+      - run: npm run build && npm test
+        working-directory: src/worker
+      - name: Package
+        run: |
+          dir="svidas-worker-$TAG"
+          mkdir -p "dist/$dir"
+          cp -r src/worker/src src/worker/pkg src/worker/wrangler.toml src/worker/package.json src/worker/deploy.cmd src/worker/deploy.sh src/LICENSE "dist/$dir/"
+          cp src/worker/DEPLOY.md "dist/$dir/README.md"
+          cd dist && zip -qr "$dir.zip" "$dir" && rm -rf "$dir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-worker
+          path: dist/*
+          if-no-files-found: error
+
+  sbom-notices:
+    needs: check-tag
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: patapim-code/Johnny
+          ref: ${{ inputs.tag }}
+          path: src
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: cargo install --locked cargo-cyclonedx@0.5.10 && cargo install --locked --features cli cargo-about@0.9.3
+      - name: SBOMs (CycloneDX)
+        run: |
+          mkdir -p dist
+          (cd src && cargo cyclonedx --format json) && (cd src/desktop && cargo cyclonedx --format json)
+          for crate in svidas-cli svidas-proxy; do cp "src/crates/$crate/$crate.cdx.json" "dist/$crate-$TAG.cdx.json"; done
+          cp src/desktop/*.cdx.json "dist/svidas-desktop-$TAG.cdx.json"
+          (cd src/npm/svidas && npm ci --ignore-scripts && npm sbom --sbom-format cyclonedx --omit dev) > "dist/svidas-npm-$TAG.cdx.json"
+      - name: Licence notices
+        run: |
+          cargo about generate --manifest-path src/Cargo.toml -c about.toml about.hbs -o dist/THIRD_PARTY_NOTICES.html
+          cargo about generate --manifest-path src/desktop/Cargo.toml -c about.toml about.hbs -o dist/THIRD_PARTY_NOTICES-desktop.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-sbom
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [build, installer, worker, sbom-notices]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/svidas-${{ inputs.tag }}-*
+          sbom-path: dist/svidas-cli-${{ inputs.tag }}.cdx.json
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          Svidas $TAG. Check a download before you run it:
+
+              sha256sum -c SHA256SUMS --ignore-missing
+              gh attestation verify <file> --repo $GITHUB_REPOSITORY
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Svidas $TAG" --notes-file notes.md dist/*
+
+  npm:
+    if: inputs.publish_npm
+    needs: publish
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: patapim-code/Johnny
+          ref: ${{ inputs.tag }}
+          path: src
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - run: cargo install wasm-bindgen-cli --version =0.2.129 --locked
+      - run: npm run build
+        working-directory: src/worker
+      - name: Publish with provenance
+        working-directory: src/npm/svidas
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          [[ "v$(node -p 'require("./package.json").version')" == "$TAG" ]] || { echo "npm/svidas version does not match $TAG" >&2; exit 1; }
+          # npm provenance checks that the package names the repository this workflow runs in.
+          npm pkg set repository.type=git "repository.url=git+https://github.com/$GITHUB_REPOSITORY.git"
+          npm ci --ignore-scripts && npm run build && npm test
+          npm publish --provenance --access public
