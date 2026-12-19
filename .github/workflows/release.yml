@@ -170,7 +170,7 @@ jobs:
           (cd src && cargo cyclonedx --format json) && (cd src/desktop && cargo cyclonedx --format json)
           for crate in svidas-cli svidas-proxy; do cp "src/crates/$crate/$crate.cdx.json" "dist/$crate-$TAG.cdx.json"; done
           cp src/desktop/*.cdx.json "dist/svidas-desktop-$TAG.cdx.json"
-          (cd src/npm/svidas && npm ci --ignore-scripts && npm sbom --sbom-format cyclonedx --omit dev) > "dist/svidas-npm-$TAG.cdx.json"
+          (cd src/npm/svidas && npm ci --ignore-scripts >&2 && npm sbom --sbom-format cyclonedx --omit dev) > "dist/svidas-npm-$TAG.cdx.json"
       - name: Licence notices
         run: |
           cargo about generate --manifest-path src/Cargo.toml -c about.toml about.hbs -o dist/THIRD_PARTY_NOTICES.html
