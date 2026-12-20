@@ -65,6 +65,10 @@ jobs:
           ext=""; [[ "$RUNNER_OS" == Windows ]] && ext=".exe"
           for bin in svidas svidas-proxy; do cp "src/target/${{ matrix.target }}/release/$bin$ext" "dist/$dir/"; done
           cp -r src/examples src/README.md src/LICENSE "dist/$dir/"
+          # The guides README.md links to, at the same paths, so the links work offline.
+          for f in docs/honeypot.md docs/api-specs.md desktop/README.md npm/svidas/README.md scripts/windows/README.md scripts/windows/start.cmd; do
+            mkdir -p "dist/$dir/$(dirname "$f")" && cp "src/$f" "dist/$dir/$f"
+          done
           "dist/$dir/svidas$ext" validate "dist/$dir/examples/svidas.yaml"
           cd dist
           if [[ "$RUNNER_OS" == Windows ]]; then 7z a "$dir.zip" "$dir" > /dev/null; else tar czf "$dir.tar.gz" "$dir"; fi
@@ -167,7 +171,7 @@ jobs:
       - name: SBOMs (CycloneDX)
         run: |
           mkdir -p dist
-          (cd src && cargo cyclonedx --format json) && (cd src/desktop && cargo cyclonedx --format json)
+          (cd src && cargo cyclonedx --format json) && (cd src/desktop && cargo cyclonedx --format json --target x86_64-pc-windows-msvc)
           for crate in svidas-cli svidas-proxy; do cp "src/crates/$crate/$crate.cdx.json" "dist/$crate-$TAG.cdx.json"; done
           cp src/desktop/*.cdx.json "dist/svidas-desktop-$TAG.cdx.json"
           (cd src/npm/svidas && npm ci --ignore-scripts >&2 && npm sbom --sbom-format cyclonedx --omit dev) > "dist/svidas-npm-$TAG.cdx.json"
@@ -203,6 +207,11 @@ jobs:
         with:
           subject-path: dist/svidas-${{ inputs.tag }}-*
           sbom-path: dist/svidas-cli-${{ inputs.tag }}.cdx.json
+      # Each archive holds svidas-proxy too, with crates the CLI does not use.
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/svidas-${{ inputs.tag }}-*
+          sbom-path: dist/svidas-proxy-${{ inputs.tag }}.cdx.json
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -241,13 +250,16 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version =0.2.129 --locked
       - run: npm run build
         working-directory: src/worker
-      - name: Publish with provenance
+      # Build and test without the npm token: the test tools (Express, Next) never see it.
+      - name: Build and test
         working-directory: src/npm/svidas
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           [[ "v$(node -p 'require("./package.json").version')" == "$TAG" ]] || { echo "npm/svidas version does not match $TAG" >&2; exit 1; }
           # npm provenance checks that the package names the repository this workflow runs in.
           npm pkg set repository.type=git "repository.url=git+https://github.com/$GITHUB_REPOSITORY.git"
           npm ci --ignore-scripts && npm run build && npm test
-          npm publish --provenance --access public
+      - name: Publish with provenance
+        working-directory: src/npm/svidas
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public --ignore-scripts
