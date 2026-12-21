@@ -41,3 +41,11 @@ runners, and publishes each file with:
 
 The workflow runs only when started by hand, never on pull requests, and it never prints the
 source. Its actions are pinned to exact commits.
+
+## Running the checks
+
+Actions is free for public repositories, so the source's checks run here too: Actions →
+checks → Run workflow, and enter a branch, tag or commit of the private source (`main` by
+default). It runs formatting, lint, every test on Linux, Windows and macOS, the benchmark
+gates, the Worker and npm tests, the many-sites test and the supply-chain check. Its logs are
+public, so each step prints only summary lines; run a failing command locally to see why.
