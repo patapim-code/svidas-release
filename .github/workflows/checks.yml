@@ -1,0 +1,93 @@
+# Runs the private source's checks here, where GitHub Actions is free for public repositories.
+# Started by hand (Actions → checks → Run workflow) with a branch, tag or commit of the source.
+# Logs are public, so each step prints only summary lines: a failing test could otherwise print
+# the attack text it was testing. Read the full output by running the same command locally.
+name: checks
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source branch, tag or commit to check"
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: patapim-code/Johnny
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Format, lint, tests, gates, example configs
+        run: |
+          # Runs a command with its output kept in a file; prints only the lines matching $1.
+          quiet() { local keep=$1; shift; local s=0; "$@" > out.log 2>&1 || s=$?; grep -E "$keep" out.log || true; echo "exit $s: $*"; return $s; }
+          quiet '^Diff in' cargo fmt --check
+          quiet '^(error|warning)(\[|:)' cargo clippy --all-targets -- -D warnings
+          quiet '^test result|FAILED$' cargo test
+          quiet '^error' cargo build --release
+          quiet '%|gate' ./target/release/svidas-bench corpora/attack/*.jsonl corpora/benign/*.jsonl --min-detection 0.9 --max-fpr 0.02
+          quiet '%|gate' ./target/release/svidas-bench corpora/gotestwaf/*.jsonl --min-detection 0.95 --max-fpr 0.02
+          for f in examples/*.yaml; do quiet '^(ok|error)' ./target/release/svidas validate "$f"; done
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: patapim-code/Johnny
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: cargo install wasm-bindgen-cli --version =0.2.129 --locked
+      - name: Worker, npm package, signing scripts, many sites end to end
+        run: |
+          quiet() { local keep=$1; shift; local s=0; "$@" > out.log 2>&1 || s=$?; grep -E "$keep" out.log || true; echo "exit $s: $*"; return $s; }
+          (cd worker && quiet '^(error|npm ERR)' npm run build && quiet '^# (pass|fail)|^not ok' npm test)
+          (cd npm/svidas && quiet '^npm ERR' npm ci --ignore-scripts && quiet '^(error|npm ERR)' npm run build && quiet '^# (pass|fail)|^not ok' npm test)
+          quiet '^# (pass|fail)|^not ok' node --test scripts/patches.test.mjs scripts/licence.test.mjs
+          quiet '^e2e|failed' bash worker/test/e2e-multi.sh
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: patapim-code/Johnny
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - run: cargo install cargo-deny --locked
+      - name: Advisories, licences, sources
+        run: cargo deny check
