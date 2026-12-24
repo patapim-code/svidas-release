@@ -98,7 +98,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - run: cargo install tauri-cli --version 2.13.1 --locked
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: cargo install tauri-cli --version 2.13.1 --locked && cargo install wasm-bindgen-cli --version =0.2.129 --locked
+      - name: svidas.js, which the app puts into Netlify sites
+        run: (cd worker && npm run build) && (cd npm/svidas && npm run build)
+        working-directory: src
       - run: sh scripts/fetch-cloudflared.sh && cargo tauri build --bundles nsis
         working-directory: src/desktop
       - run: mkdir dist && cp src/desktop/target/release/bundle/nsis/*-setup.exe dist/
